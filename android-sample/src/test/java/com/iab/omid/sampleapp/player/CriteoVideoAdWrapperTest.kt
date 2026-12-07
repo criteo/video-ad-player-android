@@ -9,6 +9,8 @@ import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.test.core.app.ApplicationProvider
 import com.iab.omid.sampleapp.manager.vast.VastAd
 import com.iab.omid.sampleapp.manager.vast.VastMediaFile
@@ -19,6 +21,7 @@ import com.iab.omid.sampleapp.player.CriteoVideoAdError.VastParsingFailed
 import com.iab.omid.sampleapp.util.CriteoLogger
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkConstructor
 import io.mockk.unmockkAll
 import io.mockk.verify
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -553,28 +556,216 @@ class CriteoVideoAdWrapperTest {
         assertEquals(0, calls)
     }
 
-    @Test
-    fun `GIVEN player WHEN play THEN delegated and callback invoked`() {
-        val w = create()
-        val p = injectMockPlayer(w)
-        var started = 0
-        w.onVideoStarted = { started++ }
-        w.play()
-        verify { p.play(false) }
-        assertEquals(1, started)
+    /** Real wrapper and player observers, with ExoPlayer decoding controlled by the test. */
+    private data class ObservedPlayer(
+        val view: CriteoVideoPlayer,
+        val engine: ExoPlayer,
+        val states: MutableStateFlow<CriteoVideoPlayer.PlayerState>,
+        val playWhenReady: Boolean
+    )
+
+    private fun loadObservedPlayer(
+        w: CriteoVideoAdWrapper,
+        duringLoad: () -> Unit = {}
+    ): ObservedPlayer {
+        val engine = mockk<ExoPlayer>(relaxed = true)
+        lateinit var listener: Player.Listener
+        var playing = false
+        var playWhenReady = false
+        mockkConstructor(ExoPlayer.Builder::class)
+        every { anyConstructed<ExoPlayer.Builder>().build() } returns engine
+        every { engine.applicationLooper } returns Looper.getMainLooper()
+        every { engine.currentPosition } returns 777L
+        every { engine.duration } returns 10_000L
+        every { engine.playbackState } returns Player.STATE_READY
+        every { engine.isPlaying } answers { playing }
+        every { engine.playWhenReady } answers { playWhenReady }
+        every { engine.addListener(any()) } answers { listener = firstArg() }
+        every { engine.playWhenReady = any() } answers { playWhenReady = firstArg(); playing = playWhenReady }
+        every { engine.play() } answers {
+            playing = true
+            listener.onIsPlayingChanged(true)
+        }
+        every { engine.pause() } answers {
+            playing = false
+            listener.onIsPlayingChanged(false)
+        }
+        routes["/video.mp4"] = MockResponse().setBody("video")
+        w.loadVideoAd(VASTSource.Xml(vast()))
+        assertEquals("control requests must be made while the video is still loading", CriteoVideoAdState.Loading, w.state)
+        duringLoad()
+        awaitUntil { w.state is CriteoVideoAdState.Error || w.field<CriteoVideoPlayer?>("videoPlayer") != null }
+        assertFalse("controlled player setup failed: ${w.state}", w.state is CriteoVideoAdState.Error)
+        val view = w.field<CriteoVideoPlayer>("videoPlayer")
+        // Deliver readiness after load() returns, as ExoPlayer would after asynchronous decoding.
+        listener.onPlaybackStateChanged(Player.STATE_READY)
+        listener.onIsPlayingChanged(playing)
+        shadowOf(Looper.getMainLooper()).idle()
+        @Suppress("UNCHECKED_CAST")
+        val states = CriteoVideoPlayer::class.java.getDeclaredField("_state")
+            .apply { isAccessible = true }.get(view) as MutableStateFlow<CriteoVideoPlayer.PlayerState>
+        return ObservedPlayer(view, engine, states, playWhenReady)
     }
 
     @Test
-    fun `GIVEN player WHEN pause THEN position saved and callback invoked`() {
+    fun `GIVEN ready paused player WHEN play THEN observer emits started exactly once`() {
+        val w = create(CriteoVideoAdConfiguration(autoLoad = false))
+        var started = 0
+        var paused = 0
+        w.onVideoStarted = { started++ }
+        w.onVideoPaused = { paused++ }
+        val observed = loadObservedPlayer(w)
+        assertEquals("loading without autoplay must not report a user pause", 0, paused)
+
+        w.play()
+        awaitUntil { started == 1 }
+
+        verify(exactly = 1) { observed.engine.play() }
+        assertTrue("explicit play must start playback", w.isPlaying)
+        w.play()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("repeated play without a state transition must not repeat the callback", 1, started)
+    }
+
+    @Test
+    fun `GIVEN playing player WHEN pause THEN position saved and observer emits paused exactly once`() {
         val w = create()
-        val p = injectMockPlayer(w)
         var paused = 0
         w.onVideoPaused = { paused++ }
+        val observed = loadObservedPlayer(w)
+        assertTrue("default configuration must start playback", w.isPlaying)
+
         w.pause()
-        verify { p.pause(false) }
-        assertEquals(1, paused)
-        assertEquals(777L, w.field<Long>("lastPlaybackPosition"))
-        assertTrue(w.field<Boolean>("isUserPaused"))
+        awaitUntil { paused == 1 }
+
+        verify(exactly = 1) { observed.engine.pause() }
+        assertFalse("explicit pause must stop playback", w.isPlaying)
+        assertEquals("pause must preserve the position", 777L, w.field<Long>("lastPlaybackPosition"))
+        w.pause()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("repeated pause without a state transition must not repeat the callback", 1, paused)
+    }
+
+    @Test
+    fun `GIVEN playing video without click through WHEN user taps twice THEN observer emits pause and resume callbacks`() {
+        val w = create()
+        var started = 0
+        var paused = 0
+        w.onVideoStarted = { started++ }
+        w.onVideoPaused = { paused++ }
+        val observed = loadObservedPlayer(w)
+        assertEquals("autoplay must emit one started callback", 1, started)
+
+        observed.view.performClick()
+        awaitUntil { paused == 1 }
+        assertFalse("user tap must pause playback", w.isPlaying)
+
+        observed.view.performClick()
+        awaitUntil { started == 2 }
+        assertTrue("second tap must resume playback", w.isPlaying)
+        assertEquals("only one pause transition occurred", 1, paused)
+        verify(exactly = 1) { observed.engine.pause() }
+        verify(exactly = 1) { observed.engine.play() }
+    }
+
+    @Test
+    fun `GIVEN default configuration WHEN loading completes without play request THEN video autoplays`() {
+        val w = create()
+        var started = 0
+        w.onVideoStarted = { started++ }
+
+        val observed = loadObservedPlayer(w)
+
+        assertTrue("default loading must pass playWhenReady=true to the player", observed.playWhenReady)
+        assertTrue("default loading must start playback without calling play", w.isPlaying)
+        assertEquals("autoplay must emit exactly one started callback", 1, started)
+    }
+
+    @Test
+    fun `GIVEN autoplay disabled WHEN loading completes without play request THEN video stays paused`() {
+        val w = create(CriteoVideoAdConfiguration(autoLoad = false))
+        var started = 0
+        var paused = 0
+        w.onVideoStarted = { started++ }
+        w.onVideoPaused = { paused++ }
+
+        val observed = loadObservedPlayer(w)
+
+        assertFalse("autoplay-disabled loading must pass playWhenReady=false", observed.playWhenReady)
+        assertFalse("video must wait for an explicit play request", w.isPlaying)
+        assertEquals("no playback has started", 0, started)
+        assertEquals("initial readiness must not be reported as a pause", 0, paused)
+    }
+
+    @Test
+    fun `GIVEN autoplay disabled WHEN play requested during loading THEN playback starts when ready`() {
+        val w = create(CriteoVideoAdConfiguration(autoLoad = false))
+        var started = 0
+        w.onVideoStarted = { started++ }
+
+        val observed = loadObservedPlayer(w) { w.play() }
+
+        assertTrue("a queued play request must override disabled autoplay", observed.playWhenReady)
+        assertTrue("queued play must take effect after loading", w.isPlaying)
+        assertEquals("queued play must emit one started callback", 1, started)
+    }
+
+    @Test
+    fun `GIVEN default autoplay WHEN pause requested during loading THEN video stays paused when ready`() {
+        val w = create()
+        var started = 0
+        w.onVideoStarted = { started++ }
+
+        val observed = loadObservedPlayer(w) { w.pause() }
+
+        assertFalse("pause during loading must override default autoplay", observed.playWhenReady)
+        assertFalse("video must respect the queued pause", w.isPlaying)
+        assertEquals("a queued pause must prevent a started callback", 0, started)
+    }
+
+    @Test
+    fun `GIVEN default autoplay WHEN play then pause requested during loading THEN latest pause wins`() {
+        val w = create()
+
+        val observed = loadObservedPlayer(w) { w.play(); w.pause() }
+
+        assertFalse("the latest pause must cancel queued play and default autoplay", observed.playWhenReady)
+        assertFalse("playback must remain paused when ready", w.isPlaying)
+    }
+
+    @Test
+    fun `GIVEN default autoplay WHEN pause then play requested during loading THEN latest play wins`() {
+        val w = create()
+
+        val observed = loadObservedPlayer(w) { w.pause(); w.play() }
+
+        assertTrue("the latest play must clear the queued pause", observed.playWhenReady)
+        assertTrue("playback must start when ready", w.isPlaying)
+    }
+
+    @Test
+    fun `GIVEN playing player WHEN mute and quartile change THEN playback callbacks are not repeated`() {
+        val w = create()
+        var started = 0
+        var paused = 0
+        w.onVideoStarted = { started++ }
+        w.onVideoPaused = { paused++ }
+        val observed = loadObservedPlayer(w)
+        assertEquals("autoplay must notify once", 1, started)
+
+        observed.states.value = observed.states.value.copy(isMuted = false)
+        shadowOf(Looper.getMainLooper()).idle()
+        observed.states.value = observed.states.value.copy(quartile = com.iab.omid.sampleapp.player.tracking.Quartile.FIRST)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("mute and quartile updates must not repeat the started callback", 1, started)
+
+        w.pause()
+        awaitUntil { paused == 1 }
+        observed.states.value = observed.states.value.copy(isMuted = true)
+        shadowOf(Looper.getMainLooper()).idle()
+        observed.states.value = observed.states.value.copy(quartile = com.iab.omid.sampleapp.player.tracking.Quartile.SECOND)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("mute and quartile updates must not repeat the paused callback", 1, paused)
     }
 
     @Test
