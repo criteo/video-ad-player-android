@@ -339,8 +339,8 @@ class CriteoVideoAdWrapper @JvmOverloads constructor(
 
     fun play() {
         playRequested = true
+        isUserPaused = false
         videoPlayer?.let { player ->
-            isUserPaused = false
             // onVideoStarted is emitted by the player state observer on the actual transition.
             player.play(fromUserInteraction = false)
         }
@@ -348,8 +348,8 @@ class CriteoVideoAdWrapper @JvmOverloads constructor(
 
     fun pause() {
         playRequested = false
+        isUserPaused = true
         videoPlayer?.let { player ->
-            isUserPaused = true
             lastPlaybackPosition = player.currentPositionMs
             // onVideoPaused is emitted by the player state observer on the actual transition.
             player.pause(fromUserInteraction = false)
